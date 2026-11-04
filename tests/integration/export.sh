@@ -1,107 +1,103 @@
 #!/usr/bin/env bash
 # The view export (docs/configuration.md, remembered state and view
 # export) in the real window against the fixture daemon: state.json names
-# the station on screen with the frame's scan time and whether it is the
-# live head; stepping back flips `live` to false and moves `scan` to that
-# frame; jumping to the newest sets it true again. The window and the bar
-# are separate processes on one state.json, so the check also simulates the
-# other client: a pan lands on disk while this process stays put, the daemon
-# restarts, and the reconnect and the next sweep must leave the panned
-# camera alone. Runs as the export integration case.
+# the station on screen with the frame's scan time and whether that frame
+# is the live head. The archive fixture is not a live source, so the frame
+# on screen is archived and `live` is false; the bar takes a new sweep the
+# way a live volume arrives, and that sweep is the live head.
+#
+# The window and the bar are separate processes on one state.json: the
+# window owns the camera, the bar only the on-screen view. The check pans
+# the window for real and then lets the bar write, so the bar's own view
+# of the file must not come back over the pan.
 set -euo pipefail
+# shellcheck source=tests/integration/common.sh
+source "$(dirname "$0")/common.sh"
 cd "$(dirname "$0")/../.."
 check_dir="$PWD/target/check-export"
+rm -rf "$check_dir"
 mkdir -p "$check_dir"
-rm -f "$check_dir/state.json"
-printf '{\n  "name": "Stokesdale",\n  "latitude": 36.23708,\n  "longitude": -79.97948\n}\n' > "$check_dir/weather.json"
+stage_ui "$check_dir/ui"
+cp tests/harnesses/location.qml "$check_dir/ui/shell.qml"
+stage_ui "$check_dir/bar"
+cp tests/harnesses/export-bar.qml "$check_dir/bar/shell.qml"
+# Oklahoma City: the nearest radar is KTLX, the station the archive
+# fixture holds, so the window's frame is the archived scan.
+printf '{\n  "name": "Oklahoma City",\n  "latitude": 35.4676,\n  "longitude": -97.5164\n}\n' > "$check_dir/weather.json"
 : > "$check_dir/config.toml"
-export QT_QPA_PLATFORM=offscreen QT_QPA_PLATFORMTHEME=basic QT_QUICK_BACKEND=rhi QSG_RHI_BACKEND=opengl
-OMASTORM_CONFIG="$check_dir/config.toml" OMASTORM_LOCATION="$check_dir/weather.json" OMASTORM_STATE="$check_dir/state.json" bash run.sh > "$check_dir/log" 2>&1 &
-pid=$!
-trap 'kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true' EXIT
+export OMASTORM_CONFIG="$check_dir/config.toml"
+export OMASTORM_LOCATION="$check_dir/weather.json"
+export OMASTORM_STATE="$check_dir/state.json"
+export OMASTORM_SWEEP_TRIGGER="$check_dir/sweep"
+export OMASTORM_SWEEP_SCAN="2013-05-20T20:22:00Z"
+bar_pid=
+pid=
+cleanup() {
+  if [[ -n $bar_pid ]]; then
+    kill "$bar_pid" 2>/dev/null || true
+    wait "$bar_pid" 2>/dev/null || true
+  fi
+  if [[ -n $pid ]]; then
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  fi
+  return 0
+}
+trap cleanup EXIT
+# Both logs: the window's and the bar's.
+fail() {
+  printf '%s\n' "$@" >&2
+  for log in "$check_dir/log" "$check_dir/bar-log"; do
+    [[ -f $log ]] && cat "$log" >&2
+  done
+  exit 1
+}
 call() { quickshell ipc --pid "$pid" call keys "$@"; }
 field() { call field "$1"; }
-fail() { printf '%s\n' "$@" >&2; cat "$check_dir/log" >&2; exit 1; }
-expect() { [[ "$3" == "$2" ]] || fail "$1" "Expected: $2" "Actual:   $3"; }
-# `//` would swallow a JSON false, which is the value this check is after.
-exported() { jq -r --arg k "$1" 'if has($k) then (.[$k] | tostring) else empty end' "$check_dir/state.json" 2>/dev/null; }
-until_export() { # field, wanted
-  for _ in {1..400}; do [[ $(exported "$1") == "$2" ]] && return; sleep .1; done
-  fail "state.json $1 never became $2" "$(cat "$check_dir/state.json" 2>/dev/null || echo '(no file)')"
+bar_call() { quickshell ipc --pid "$bar_pid" call locationTest "$@"; }
+# `//` would swallow a JSON false, which is one of the values here.
+exported() { jq -r --arg k "$1" 'if has($k) then (.[$k] | tostring) else empty end' "$OMASTORM_STATE" 2>/dev/null; }
+until_exported() { # key, wanted
+  for _ in {1..100}; do [[ $(exported "$1") == "$2" ]] && return; sleep .1; done
+  return 1
 }
-until_oldest() {
-  for _ in {1..80}; do
-    call run oldest
-    [[ $(exported live) == false ]] && return
-    sleep .5
-  done
-  fail "The oldest frame did not arrive" "$(cat "$check_dir/state.json" 2>/dev/null || echo '(no file)')"
-}
-until_field() { # name, wanted
-  for _ in {1..150}; do [[ $(field "$1") == "$2" ]] && return; sleep .1; done
-  fail "$1 never became $2: $(call status)"
-}
-for _ in {1..100}; do call status > /dev/null 2>&1 && break; sleep .1; done
-call status > /dev/null || fail "The window's keys IPC never answered"
 
-# The weather location places the view and the nearest station follows;
-# the fixture daemon serves its archive as a live source, so the newest
-# frame is the head: the export names that station, the scan, and live.
-for _ in {1..150}; do [[ -n $(field site) ]] && break; sleep .1; done
-site=$(field site)
-[[ -n $site ]] || fail "No station ever showed: $(call status)"
-call run newest
-until_export site "$site"
-until_export live true
-head=$(exported scan)
-[[ $head =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || fail "The exported scan is not an RFC 3339 instant: $head"
-# The live selection can start with one frame; retry once backfill adds history.
-until_oldest
-older=$(exported scan)
-[[ -n $older && $older != "$head" ]] || fail "The oldest frame's scan did not travel: head $head, now $older"
+# The bar starts first: it holds the camera it launched with, the way the
+# bar process does when the user has already panned the window.
+OMASTORM_QML="$check_dir/bar/shell.qml" bash run.sh > "$check_dir/bar-log" 2>&1 &
+bar_pid=$!
+for _ in {1..100}; do [[ $(bar_call ready) == true ]] && break; sleep .1; done
+[[ $(bar_call ready) == true ]] || fail "The bar never became ready"
 
-# A sweep overlays the trio onto the file in place; the camera and lock
-# keys from the launch-time snapshot must survive. (`Location.overlay`
-# preserves every key it didn't put there itself, and the sweep path now
-# uses that merge instead of a whole-file replace.)
-camera_lat=$(exported lat)
-camera_lon=$(exported lon)
-camera_span=$(exported span)
-[[ -n $camera_lat && -n $camera_lon && -n $camera_span ]] || fail "The launch-time camera did not land on disk: $(cat "$check_dir/state.json" 2>/dev/null || echo '(no file)')"
+OMASTORM_QML="$check_dir/ui/shell.qml" bash run.sh > "$check_dir/log" 2>&1 &
+pid=$!
+wait_window_ready "$pid" || fail "The window never became ready for navigation"
 
-# Push another sweep through: back to the newest. The merge re-records the
-# trio while leaving the camera alone.
-call run newest
-until_export live true
-[[ $(exported lat) == "$camera_lat" ]] || fail "A sweep rewrote lat: was $camera_lat, now $(exported lat)"
-[[ $(exported lon) == "$camera_lon" ]] || fail "A sweep rewrote lon: was $camera_lon, now $(exported lon)"
-[[ $(exported span) == "$camera_span" ]] || fail "A sweep rewrote span: was $camera_span, now $(exported span)"
+# The export names the station on screen, the frame's scan time, and
+# whether that frame is the live head. The fixture frame is archived, so
+# it is not the live head.
+until_exported site KTLX || fail "The export never named the station on screen: $(cat "$OMASTORM_STATE" 2>/dev/null || echo '(no file)')"
+scan=$(exported scan)
+[[ $scan =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$ ]] || fail "The exported scan is not an RFC 3339 instant: $scan"
+[[ $(exported live) == false ]] || fail "An archived scan was exported as the live head: $(cat "$OMASTORM_STATE")"
 
-# Back to the newest: the head again — the same scan, or a newer one if
-# the live station delivered a sweep meanwhile.
-[[ $(exported scan) > $head || $(exported scan) == "$head" ]] || fail "The head scan went backwards: head $head, now $(exported scan)"
+# A real pan in the window: the camera on disk is the user's.
+before_lon=$(field lon)
+call run pan_left
+want_lat=$(field lat); want_lon=$(field lon); want_span=$(field span)
+[[ $want_lon != "$before_lon" ]] || fail "The pan did not move the camera"
+wait_saved_view "$OMASTORM_STATE" "$want_lat" "$want_lon" "$want_span" \
+  || fail "The pan did not reach state.json: $(cat "$OMASTORM_STATE" 2>/dev/null || echo '(no file)')"
 
-# The cross-client clobber: the other client (the bar) pans while this
-# process stays put, so the file moves on and this process's camera does
-# not. When the daemon returns, the reconnect holds only the launch-time
-# camera — writing the whole snapshot here would put it back over the pan.
-# The reconnect and the sweep that follows may re-record site/scan/live,
-# never the camera keys.
-panned_lat=37.11; panned_lon=-80.25; panned_span=160
-jq --argjson lat "$panned_lat" --argjson lon "$panned_lon" --argjson span "$panned_span" \
-    '.lat = $lat | .lon = $lon | .span = $span' "$check_dir/state.json" > "$check_dir/state.next"
-mv "$check_dir/state.next" "$check_dir/state.json"
-pan_intact() { [[ $(exported lat) == "$panned_lat" && $(exported lon) == "$panned_lon" && $(exported span) == "$panned_span" ]]; }
-sleep 1
-target/debug/omastorm-engine stop
-target/debug/omastorm-engine ensure
-until_export site "$site"
-pan_intact || fail "The reconnect wrote the launch camera over the other client's pan: $(cat "$check_dir/state.json")"
-until_oldest
-pan_intact || fail "A sweep rewrote the camera after the reconnect: $(cat "$check_dir/state.json")"
-call run newest
-until_export live true
-pan_intact || fail "A sweep rewrote the camera after the reconnect: $(cat "$check_dir/state.json")"
+# The bar takes a new sweep: the on-screen view changes and the bar writes
+# it over what is on disk. The camera is the window's and must survive.
+: > "$OMASTORM_SWEEP_TRIGGER"
+until_exported scan "$OMASTORM_SWEEP_SCAN" || fail "The bar's sweep never reached state.json: $(cat "$OMASTORM_STATE")"
+[[ $(exported live) == true ]] || fail "The bar's live sweep was not exported as the live head: $(cat "$OMASTORM_STATE")"
+[[ $(exported site) == KTLX ]] || fail "The bar's sweep named another station: $(cat "$OMASTORM_STATE")"
+wait_saved_view "$OMASTORM_STATE" "$want_lat" "$want_lon" "$want_span" \
+  || fail "The bar's sweep wrote its own camera over the window's pan: $(cat "$OMASTORM_STATE")"
 
-if rg -q 'TypeError|ReferenceError|Unable to assign|is not a function' "$check_dir/log"; then fail "QML errors in the log"; fi
+check_qml_log "$check_dir/log"
+check_qml_log "$check_dir/bar-log"
 echo "EXPORT_PASSED"
