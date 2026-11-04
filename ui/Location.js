@@ -371,10 +371,14 @@ function overlay(existing, site, scan, live, fallback) {
     if (!validPair(e.lat, e.lon) && validPair(f.lat, f.lon)) { out.lat = f.lat; out.lon = f.lon; }
     if (!(typeof e.span === "number" && isFinite(e.span) && e.span > 0)
         && typeof f.span === "number" && isFinite(f.span) && f.span > 0) out.span = f.span;
-    if (site) { out.site = site; out.live = live === true; }
-    else { delete out.site; delete out.live; }
+    // The trio lands in the same order the snapshot writes it, so a sweep
+    // never reshuffles the file's keys.
+    if (site) out.site = site;
+    else delete out.site;
     if (scan) out.scan = scan;
     else delete out.scan;
+    if (site) out.live = live === true;
+    else delete out.live;
     return out;
 }
 

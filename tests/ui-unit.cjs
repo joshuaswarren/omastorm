@@ -28,6 +28,49 @@ assert.equal(Location.rankMosaics(mosaics, '', 35.4, -97.5, true, 'mrms-conus', 
 assert.equal(Location.rankMosaics(mosaics, '', 50, 10, true, '', 4, false)[0].id, 'opera');
 assert.equal(Location.coveringMosaic(mosaics, 35.4, -97.5).id, 'mrms-conus');
 assert.equal(Location.coveringMosaic(mosaics, 61, -150), null);
+// The view export (docs/configuration.md, remembered state and view export):
+// the state object the window writes, and the overlay a sweep writes over
+// what is already on disk.
+const viewState = Location.stateObject(30.332, -81.656, 210, Location.polarLock('KJAX'),
+    'Jacksonville', 'KJAX', '2026-09-10T18:42:11Z', true);
+assert.deepEqual(Object.keys(viewState), ['lat', 'lon', 'span', 'lock', 'name', 'site', 'scan', 'live']);
+assert.equal(viewState.live, true);
+assert.equal(viewState.lock.target.siteId, 'KJAX');
+assert.equal(viewState.name, 'Jacksonville');
+// No station on screen: there is no live head to name.
+const noSite = Location.stateObject(30.332, -81.656, 210, null, 'Jacksonville', '', '', false);
+assert.deepEqual(Object.keys(noSite), ['lat', 'lon', 'span', 'name']);
+assert.equal(noSite.live, undefined);
+// An overlay changes the trio and nothing else, in the file's own key order.
+const onDisk = {lat: 30.332, lon: -81.656, span: 210, lock: Location.polarLock('KJAX'),
+    name: 'Jacksonville', site: 'KJAX', scan: '2026-09-10T18:42:11Z', live: true};
+const swept = Location.overlay(onDisk, 'KTLX', '2026-09-10T18:45:00Z', false);
+assert.deepEqual(Object.keys(swept), ['lat', 'lon', 'span', 'lock', 'name', 'site', 'scan', 'live']);
+assert.equal(swept.lat, 30.332);
+assert.equal(swept.lon, -81.656);
+assert.equal(swept.span, 210);
+assert.equal(swept.lock.target.siteId, 'KJAX');
+assert.equal(swept.name, 'Jacksonville');
+assert.equal(swept.site, 'KTLX');
+assert.equal(swept.scan, '2026-09-10T18:45:00Z');
+assert.equal(swept.live, false);
+// A station that is gone drops the trio's site and live flag.
+const dropped = Location.overlay(onDisk, '', '', false);
+assert.equal(dropped.site, undefined);
+assert.equal(dropped.live, undefined);
+assert.equal(dropped.scan, undefined);
+assert.equal(dropped.lat, 30.332);
+// The fallback centre fills a gap only: a file with a centre keeps its own.
+const filled = Location.overlay({}, 'KTLX', '2026-09-10T18:45:00Z', true, {lat: 1.5, lon: 2.5, span: 90});
+assert.equal(filled.lat, 1.5);
+assert.equal(filled.lon, 2.5);
+assert.equal(filled.span, 90);
+const kept = Location.overlay({lat: 9.5, lon: 8.5, span: 120}, 'KTLX', '2026-09-10T18:45:00Z', true,
+    {lat: 1.5, lon: 2.5, span: 90});
+assert.equal(kept.lat, 9.5);
+assert.equal(kept.lon, 8.5);
+assert.equal(kept.span, 120);
+
 const Keys = moduleBody('Keys');
 assert.equal(Keys.resolve({play:'Space',unknown:'x'}, x=>x).errors.length, 1);
 assert.equal(Keys.resolve({play:'h'}, x=>x).errors.length, 1);
